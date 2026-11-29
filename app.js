@@ -30,11 +30,13 @@ function newId() {
   return [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-const uid = localStorage.pawn_uid || (localStorage.pawn_uid = newId());
+// Identité propre à chaque onglet : deux onglets d'un même navigateur (ou un onglet et sa copie)
+// sont deux joueurs distincts. Elle survit au rechargement de la page mais pas à la fermeture de l'onglet.
+const uid = sessionStorage.pawn_uid || (sessionStorage.pawn_uid = newId());
 
 const state = {
   screen: 'home',
-  player: normalizePlayer(JSON.parse(localStorage.pawn_player || 'null'), uid),
+  player: { ...normalizePlayer(JSON.parse(localStorage.pawn_player || 'null'), uid), id: uid },
   previewRankId: null, // Permet d'inspecter n'importe quel grade/matière en 3D dans le QG
   room: null,
   channel: null,

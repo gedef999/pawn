@@ -1,4 +1,4 @@
-const CACHE = 'pawn-arena-v8';
+const CACHE = 'pawn-arena-v9';
 const ASSETS = [
   './',
   './index.html',
