@@ -42,6 +42,7 @@ const state = {
   relay: null, // Relais WebSocket de server.mjs : null = pas encore testé, false = jeu servi comme simples fichiers
   peers: [], // Liaisons directes WebRTC ouvertes (l'hôte est au centre et retransmet entre invités)
   pendingLink: null, // Liaison directe en cours d'établissement (codes pas encore échangés)
+  pendingInvite: null, // Côté hôte : invitation en attente de réponse, réaffichée telle quelle si la fenêtre est rouverte
   game: null,
   activeMatchPlayers: [null, null], // [blancs, noirs] de la partie en cours
   selected: null,
@@ -583,9 +584,14 @@ function broadcast(type, payload = null) {
 
 // --- Liaison directe entre appareils (WebRTC), sans serveur relais ---
 
-function closeDirectLinks() {
+function dropPendingLink() {
   state.pendingLink?.close();
   state.pendingLink = null;
+  state.pendingInvite = null;
+}
+
+function closeDirectLinks() {
+  dropPendingLink();
   state.peers.splice(0).forEach(link => link.close());
 }
 
@@ -626,10 +632,29 @@ function directCodeError(error, expected) {
       : 'C’est un code d’invitation. Collez ici le code de réponse renvoyé par votre ami.';
   }
   if (error?.message === 'invalid') return 'Code incomplet ou abîmé. Recopiez-le en entier, du début à la fin.';
+  if (error?.message === 'stale') return 'Ce code répond à une ancienne invitation, qui n’est plus valable. Renvoyez à votre ami le lien de l’étape 1 et demandez-lui un nouveau code.';
+  if (error?.message === 'used') return 'Un code de réponse a déjà été utilisé pour cette invitation. Recommencez avec une nouvelle invitation.';
   return 'La liaison directe n’a pas pu être préparée sur cet appareil.';
 }
 
-const DIRECT_BLOCKED = 'La liaison n’a pas abouti : l’un des deux réseaux bloque les connexions directes. Fermez cette fenêtre et relancez une invitation pour réessayer.';
+const DIRECT_FAILED_HOST = 'La liaison n’a pas abouti. Recommencez avec une nouvelle invitation. Si cela échoue encore, l’un des deux réseaux bloque les connexions directes.';
+const DIRECT_FAILED_GUEST = 'La liaison n’a pas abouti. Demandez une nouvelle invitation à votre ami. Si cela échoue encore, l’un des deux réseaux bloque les connexions directes.';
+// Délai après lequel une liaison qui tarde affiche des conseils au lieu de tourner sans fin
+const DIRECT_SLOW_MS = 20000;
+// Dernière invitation à laquelle cet appareil a répondu : y répondre de nouveau périme le code déjà envoyé
+const ANSWERED_KEY = 'pawn_invite_answered';
+
+// Fenêtre de liaison directe actuellement à l'écran ('invite' côté hôte, 'join' côté invité)
+const directModal = role => $(`.modal [data-direct="${role}"]`);
+
+async function shareField(field, text) {
+  try {
+    await navigator.share({ text: text || field.value });
+  } catch (e) {
+    // Partage annulé par le joueur : rien à faire. Partage impossible : on copie à la place.
+    if (e?.name !== 'AbortError') copyField(field);
+  }
+}
 
 async function copyField(field) {
   field.focus();
@@ -646,73 +671,127 @@ async function copyField(field) {
 }
 
 // Côté hôte : génère le code d'invitation puis attend le code de réponse de l'ami
-async function showDirectInvite() {
+// L'invitation en attente est conservée : fermer puis rouvrir la fenêtre réaffiche le même lien,
+// sinon le code de réponse que l'ami est en train d'envoyer ne correspondrait plus à rien.
+async function showDirectInvite({ renew = false } = {}) {
   const r = state.room;
   if (!r || r.host !== uid) return;
   if (!p2pSupported) return toast('Ce navigateur ne permet pas la liaison directe');
   if (r.players.length >= (r.settings.mode === 'duel' ? 2 : 8)) return toast('Le salon est complet');
 
   modal(`<button class="modal-close" data-close>${icon('x')}</button>
-    <p class="eyebrow"><span></span> LIAISON DIRECTE</p><h2>Inviter sans serveur</h2>
+    <p class="eyebrow" data-direct="invite"><span></span> LIAISON DIRECTE</p><h2>Inviter sans serveur</h2>
     <p class="modal-help">Vos deux appareils se relient directement. Envoyez le lien à votre ami par messagerie, puis collez ici le code qu’il vous renvoie.</p>
     <label class="field-label">1 · ENVOYEZ-LUI CE LIEN D’INVITATION
       <textarea class="signal-box" id="p2p-out" readonly placeholder="Préparation du lien…"></textarea>
     </label>
     <button class="share-btn" id="p2p-copy" disabled>${icon('copy', 14)} Copier le lien d’invitation</button>
+    ${navigator.share ? `<button class="share-btn direct-share" id="p2p-share" disabled>${icon('share', 14)} Envoyer le lien par messagerie</button>` : ''}
     <label class="field-label direct-step">2 · COLLEZ ICI LE CODE DE RÉPONSE QU’IL VOUS RENVOIE
       <textarea class="signal-box" id="p2p-in" placeholder="PAWN-REPONSE…"></textarea>
     </label>
     <p class="modal-error hidden" id="p2p-error"></p>
-    <button class="primary modal-submit" id="p2p-connect" disabled>${icon('link')} Relier nos appareils</button>`);
+    <button class="primary modal-submit" id="p2p-connect" disabled>${icon('link')} Relier nos appareils</button>
+    <p class="direct-wait hidden" id="p2p-wait"><i></i> Recherche de l’appareil de votre ami… Il doit avoir la page du jeu ouverte devant lui.</p>
+    <div class="direct-note hidden" id="p2p-slow">
+      <b>Toujours rien ?</b> Demandez à votre ami de revenir sur la page du jeu où son code est affiché, sans rouvrir le lien. Si rien ne bouge, recommencez avec une nouvelle invitation.
+      <small id="p2p-diag"></small>
+    </div>
+    <button class="text-action direct-join-link hidden" id="p2p-renew">Recommencer avec une nouvelle invitation</button>`);
 
+  const marker = directModal('invite');
   const out = $('#p2p-out');
   const input = $('#p2p-in');
   const copy = $('#p2p-copy');
+  const share = $('#p2p-share');
   const connect = $('#p2p-connect');
   const error = $('#p2p-error');
+  const renewBtn = $('#p2p-renew');
   const showError = text => {
     error.textContent = text;
     error.classList.remove('hidden');
   };
+  renewBtn.onclick = () => showDirectInvite({ renew: true });
 
-  state.pendingLink?.close();
-  state.pendingLink = null;
+  if (renew) dropPendingLink();
+  let pending = state.pendingInvite;
+  if (!pending) {
+    // Une réponse préparée côté invité sur cet appareil n'a plus lieu d'être
+    state.pendingLink?.close();
+    state.pendingLink = null;
 
-  let invite;
-  try {
-    invite = await createInvite(directLinkHandlers({
-      onOpen() {
-        if (out.isConnected) $('.modal-backdrop')?.remove();
-        toast('Appareil relié en direct');
-        if (state.screen === 'room') renderRoom();
-      },
-      onFail() {
-        if (out.isConnected) showError(DIRECT_BLOCKED);
-      },
-    }));
-  } catch (e) {
-    if (out.isConnected) showError(directCodeError(e));
-    return;
+    let invite;
+    try {
+      invite = await createInvite(directLinkHandlers({
+        onOpen() {
+          state.pendingInvite = null;
+          if (directModal('invite')) $('.modal-backdrop')?.remove();
+          toast('Appareil relié en direct');
+          if (state.screen === 'room') renderRoom();
+        },
+        onFail() {
+          state.pendingInvite = null;
+          if (!directModal('invite')) return;
+          $('#p2p-wait').classList.add('hidden');
+          $('#p2p-slow').classList.add('hidden');
+          $('#p2p-renew').classList.remove('hidden');
+          $('#p2p-error').textContent = DIRECT_FAILED_HOST;
+          $('#p2p-error').classList.remove('hidden');
+        },
+      }));
+    } catch (e) {
+      if (marker.isConnected) showError(directCodeError(e));
+      return;
+    }
+    // Fenêtre fermée pendant la préparation : l'invitation est abandonnée
+    if (!marker.isConnected) return invite.link.close();
+
+    pending = state.pendingInvite = { invite, acceptedAt: 0 };
+    state.pendingLink = invite.link;
   }
-  // Fenêtre fermée pendant la préparation : l'invitation est abandonnée
-  if (!out.isConnected) return invite.link.close();
 
-  state.pendingLink = invite.link;
+  const { invite } = pending;
   // Lien cliquable : chez l'ami, le jeu s'ouvre directement sur l'étape du code de réponse
   out.value = `${location.origin}${location.pathname}${INVITE_HASH}${invite.code}`;
   copy.disabled = false;
-  connect.disabled = false;
   copy.onclick = () => copyField(out);
+  if (share) {
+    share.disabled = false;
+    share.onclick = () => shareField(out, `Rejoins-moi pour une partie d’échecs sur Pawn : ${out.value}`);
+  }
 
+  // Code de réponse accepté : on attend l'ami, puis on affiche des conseils si la liaison tarde
+  const showWaiting = () => {
+    connect.disabled = true;
+    connect.textContent = 'Liaison en cours…';
+    input.readOnly = true;
+    if (!input.value) input.placeholder = 'Code de réponse déjà collé';
+    $('#p2p-wait').classList.remove('hidden');
+    const tick = () => {
+      if (!marker.isConnected || state.pendingInvite !== pending) return clearInterval(timer);
+      if (Date.now() - pending.acceptedAt < DIRECT_SLOW_MS) return;
+      $('#p2p-slow').classList.remove('hidden');
+      $('#p2p-diag').textContent = `Diagnostic : ${invite.link.diag()}`;
+      renewBtn.classList.remove('hidden');
+    };
+    const timer = setInterval(tick, 1000);
+    tick();
+  };
+
+  if (pending.acceptedAt) return showWaiting();
+
+  connect.disabled = false;
   connect.onclick = async () => {
     error.classList.add('hidden');
     connect.disabled = true;
     try {
       await invite.accept(input.value);
-      connect.textContent = 'Liaison en cours…';
+      pending.acceptedAt = Date.now();
+      if (marker.isConnected) showWaiting();
     } catch (e) {
       showError(directCodeError(e, 'reply'));
       connect.disabled = false;
+      if (e?.message === 'used') renewBtn.classList.remove('hidden');
     }
   };
 }
@@ -722,7 +801,7 @@ function showDirectJoin(invitation = '') {
   if (!p2pSupported) return toast('Ce navigateur ne permet pas la liaison directe');
 
   modal(`<button class="modal-close" data-close>${icon('x')}</button>
-    <p class="eyebrow"><span></span> LIAISON DIRECTE</p><h2>Rejoindre un ami</h2>
+    <p class="eyebrow" data-direct="join"><span></span> LIAISON DIRECTE</p><h2>Rejoindre un ami</h2>
     <p class="modal-help">Collez l’invitation reçue, puis renvoyez votre code de réponse à votre ami.</p>
     <label class="field-label">1 · COLLEZ LE LIEN D’INVITATION REÇU
       <textarea class="signal-box" id="p2p-in" placeholder="Lien d’invitation…"></textarea>
@@ -732,11 +811,15 @@ function showDirectJoin(invitation = '') {
       <label class="field-label direct-step">2 · RENVOYEZ-LUI CE CODE DE RÉPONSE
         <textarea class="signal-box" id="p2p-out" readonly></textarea>
       </label>
+      <p class="direct-note direct-renewed hidden" id="p2p-new"><b>Nouveau code.</b> Celui que vous aviez déjà envoyé n’est plus valable : envoyez celui-ci à votre ami.</p>
       <button class="share-btn" id="p2p-copy">${icon('copy', 14)} Copier le code de réponse</button>
-      <p class="direct-wait"><i></i> Le salon s’ouvrira dès que votre ami aura collé ce code.</p>
+      ${navigator.share ? `<button class="share-btn direct-share" id="p2p-share">${icon('share', 14)} Envoyer le code par messagerie</button>` : ''}
+      <p class="direct-wait"><i></i> Envoyez ce code, puis revenez sur cette page et gardez-la ouverte : le salon s’ouvrira dès que votre ami l’aura collé.</p>
+      <p class="direct-note">Ne rouvrez pas le lien d’invitation : cela créerait un nouveau code et celui-ci ne marcherait plus.</p>
     </div>
     <p class="modal-error hidden" id="p2p-error"></p>`);
 
+  const marker = directModal('join');
   const input = $('#p2p-in');
   const out = $('#p2p-out');
   const answerBtn = $('#p2p-answer');
@@ -746,13 +829,17 @@ function showDirectJoin(invitation = '') {
     error.classList.remove('hidden');
   };
   $('#p2p-copy').onclick = () => copyField(out);
+  if ($('#p2p-share')) $('#p2p-share').onclick = () => shareField(out);
+  // Fenêtre fermée par le joueur : l'invitation ne doit pas se rouvrir au prochain chargement de la page
+  $('.modal-backdrop').addEventListener('click', e => {
+    if (e.target === e.currentTarget || e.target.closest('[data-close]')) clearInviteHash();
+  });
   input.focus();
 
   answerBtn.onclick = async () => {
     error.classList.add('hidden');
     answerBtn.disabled = true;
-    state.pendingLink?.close();
-    state.pendingLink = null;
+    dropPendingLink();
     try {
       const reply = await answerInvite(input.value, directLinkHandlers({
         onOpen(link) {
@@ -766,17 +853,23 @@ function showDirectJoin(invitation = '') {
           socket?.close();
           state.room = null;
           history.replaceState({}, '', location.pathname);
-          if (out.isConnected) $('.modal-backdrop')?.remove();
+          localStorage.removeItem(ANSWERED_KEY);
+          if (marker.isConnected) $('.modal-backdrop')?.remove();
           toast('Appareils reliés — ouverture du salon…');
           broadcast('hello', publicPlayerSnapshot());
         },
         onFail() {
-          if (out.isConnected) showError(DIRECT_BLOCKED);
+          if (marker.isConnected) showError(DIRECT_FAILED_GUEST);
         },
       }));
       // Fenêtre fermée pendant la préparation : la réponse est abandonnée
-      if (!out.isConnected) return reply.link.close();
+      if (!marker.isConnected) return reply.link.close();
 
+      // Lien rouvert ou page rechargée : le code précédent, peut-être déjà envoyé, ne vaut plus rien
+      if (reply.inviteId) {
+        if (localStorage.getItem(ANSWERED_KEY) === reply.inviteId) $('#p2p-new').classList.remove('hidden');
+        localStorage.setItem(ANSWERED_KEY, reply.inviteId);
+      }
       state.pendingLink = reply.link;
       out.value = reply.code;
       input.readOnly = true;
@@ -795,11 +888,15 @@ function showDirectJoin(invitation = '') {
   }
 }
 
+function clearInviteHash() {
+  if (location.hash.startsWith(INVITE_HASH)) history.replaceState({}, '', location.pathname + location.search);
+}
+
+// L'invitation reste dans l'adresse tant que la liaison n'est pas faite : si le téléphone recharge la page
+// pendant que le joueur est dans sa messagerie, il retombe sur cette étape au lieu de l'accueil.
 function openInviteFromHash() {
   if (!location.hash.startsWith(INVITE_HASH)) return;
-  const invitation = location.hash.slice(INVITE_HASH.length);
-  history.replaceState({}, '', location.pathname);
-  showDirectJoin(invitation);
+  showDirectJoin(location.hash.slice(INVITE_HASH.length));
 }
 
 function syncRoomStructures() {
@@ -926,7 +1023,7 @@ function renderRoom() {
 
   $('[data-copy]')?.addEventListener('click', () => copyText(r.code, $('[data-copy]')));
   $('[data-share]')?.addEventListener('click', shareRoom);
-  $('[data-direct-invite]')?.addEventListener('click', showDirectInvite);
+  $('[data-direct-invite]')?.addEventListener('click', () => showDirectInvite());
 
   $('[data-add-bot]')?.addEventListener('click', () => {
     if (r.players.length >= maxPlayers) return;

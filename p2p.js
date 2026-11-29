@@ -66,6 +66,24 @@ async function readCode(raw, prefix) {
   }
 }
 
+// Identifiant d'une invitation : repris dans la réponse pour reconnaître une réponse à une invitation périmée
+function offerId(sdp = '') {
+  return /a=ice-ufrag:(\S+)/.exec(sdp)?.[1] || '';
+}
+
+// Résumé des adresses annoncées : i = adresse locale, m = nom local masqué, s = adresse publique
+function candidateSummary(sdp = '') {
+  const count = { i: 0, m: 0, s: 0 };
+  for (const line of sdp.split(/\r?\n/)) {
+    if (!line.startsWith('a=candidate:')) continue;
+    const fields = line.split(' ');
+    if (fields[7] !== 'host') count.s++;
+    else if (fields[4].endsWith('.local')) count.m++;
+    else count.i++;
+  }
+  return `${count.i}i ${count.m}m ${count.s}s`;
+}
+
 function waitForIce(pc) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise(resolve => {
@@ -123,6 +141,12 @@ function createLink(pc, handlers) {
       try { channel?.close(); } catch {}
       try { pc.close(); } catch {}
     },
+    // Ligne de diagnostic affichée quand la liaison tarde, pour comprendre où elle bloque
+    diag() {
+      const local = candidateSummary(pc.localDescription?.sdp);
+      const remote = candidateSummary(pc.remoteDescription?.sdp);
+      return `${pc.iceConnectionState}/${pc.connectionState} · moi ${local} · ami ${remote}`;
+    },
     attach(dataChannel) {
       channel = dataChannel;
       channel.onopen = () => {
@@ -163,12 +187,16 @@ export async function createInvite(handlers) {
     link.attach(pc.createDataChannel('pawn'));
     await pc.setLocalDescription(await pc.createOffer());
     await waitForIce(pc);
+    const id = offerId(pc.localDescription.sdp);
     const code = INVITE_PREFIX + await pack({ s: pc.localDescription.sdp });
     return {
       code,
       link,
+      // Erreurs en plus de celles de readCode : 'stale' (réponse à une autre invitation) ou 'used' (réponse déjà donnée)
       async accept(replyCode) {
-        const { s } = await readCode(replyCode, REPLY_PREFIX);
+        const { s, o } = await readCode(replyCode, REPLY_PREFIX);
+        if (o && id && o !== id) throw new Error('stale');
+        if (pc.signalingState !== 'have-local-offer') throw new Error('used');
         try {
           await pc.setRemoteDescription({ type: 'answer', sdp: s });
         } catch {
@@ -196,7 +224,8 @@ export async function answerInvite(inviteCode, handlers) {
     }
     await pc.setLocalDescription(await pc.createAnswer());
     await waitForIce(pc);
-    return { code: REPLY_PREFIX + await pack({ s: pc.localDescription.sdp }), link };
+    const inviteId = offerId(s);
+    return { code: REPLY_PREFIX + await pack({ s: pc.localDescription.sdp, o: inviteId }), inviteId, link };
   } catch (error) {
     link.close();
     throw error;

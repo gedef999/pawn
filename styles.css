@@ -547,7 +547,14 @@ h1, h2 { font-family: 'Manrope'; letter-spacing: -0.04em; }
   box-shadow: 0 0 8px #78be77;
 }
 .direct-wait i { background: var(--gold); box-shadow: none; animation: pulse 1s infinite; }
+.direct-wait { line-height: 1.45; }
 .direct-join-link { width: 100%; margin-top: 6px; }
+.direct-share { margin-top: 8px; }
+.direct-note { margin: 10px 0 0; color: #8f949e; font-size: 11px; line-height: 1.5; }
+.direct-note b { color: #d9dce2; }
+.direct-note small { display: block; margin-top: 6px; color: #6d727c; font: 400 10px/1.4 ui-monospace, Consolas, monospace; word-break: break-word; }
+.direct-renewed { color: var(--gold2); }
+.direct-renewed b { color: var(--gold2); }
 .direct-step { margin-top: 16px; }
 .signal-box {
   height: 84px;
