@@ -1090,3 +1090,104 @@ h1, h2 { font-family: 'Manrope'; letter-spacing: -0.04em; }
   }
   .square.capture::after { border-width: 4px; }
 }
+
+/* Connexion des joueurs */
+.profile-list { display: grid; gap: 8px; max-height: 38vh; overflow: auto; margin-bottom: 4px; }
+.profile-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 14px;
+  text-align: left;
+  color: inherit;
+  background: #181c23;
+  border: 1px solid #2b303a;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: 0.15s;
+}
+.profile-row:hover { background: #1e232c; border-color: rgba(216, 179, 106, 0.5); }
+.profile-row > span:nth-child(2) { display: grid; gap: 2px; min-width: 0; }
+.profile-row b { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-row small { font-size: 11px; color: #8f949e; }
+.profile-row i { margin-left: auto; font-style: normal; color: var(--gold2); font-size: 18px; }
+.profile-avatar {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: #22262e;
+  color: var(--gold2);
+  font-size: 24px;
+}
+.welcome-or { display: flex; align-items: center; gap: 10px; margin: 16px 0 12px; color: #6d727c; font: 700 9px 'Manrope'; letter-spacing: 0.16em; text-transform: uppercase; }
+.welcome-or::before, .welcome-or::after { content: ''; flex: 1; height: 1px; background: #2b303a; }
+.profile-account { margin: 16px 0; padding: 14px; background: #0f1217; border: 1px solid #262b34; border-radius: 10px; }
+.profile-account > small { font: 700 9px 'Manrope'; letter-spacing: 0.14em; color: #8d929c; }
+.profile-account p { margin: 8px 0 12px; font-size: 11.5px; line-height: 1.5; color: #8f949e; }
+.profile-account .share-btn + .share-btn, .profile-account .signal-box { margin-top: 8px; }
+
+/* Onglet Tournois */
+.armory-btn.active { background: rgba(216, 179, 106, 0.22); }
+.tourney-page { max-width: 860px; margin: 0 auto; padding: 34px 0 20px; }
+.tourney-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+.tourney-head .eyebrow { margin: 0 0 8px; }
+.tourney-head h1 { margin: 0; font-size: 34px; }
+.tourney-create { height: 44px; padding: 0 20px; border-radius: 10px; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.tourney-list { display: grid; gap: 10px; }
+.tourney-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 18px;
+  background: #14171d;
+  border: 1px solid #2a2f38;
+  border-radius: 12px;
+}
+.tourney-card.running { opacity: 0.8; }
+.tourney-glyph {
+  width: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: #22262e;
+  color: var(--gold2);
+  font-size: 28px;
+}
+.tourney-info { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.tourney-info b { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tourney-info small { font-size: 11.5px; color: #8f949e; }
+.tourney-status { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: #9fd3a0; }
+.tourney-card.running .tourney-status { color: #d8b36a; }
+.tourney-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.tourney-action { height: 40px; padding: 0 20px; border-radius: 9px; font-size: 12.5px; white-space: nowrap; }
+.tourney-action:disabled { opacity: 0.5; cursor: default; }
+.tourney-empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 54px 20px;
+  text-align: center;
+  background: #12151a;
+  border: 1px dashed #2f3540;
+  border-radius: 12px;
+}
+.tourney-empty span { font-size: 40px; color: #4a4f5a; }
+.tourney-empty b { font-size: 15px; }
+.tourney-empty small { color: #8f949e; font-size: 12px; }
+.tourney-note { margin: 18px 2px 0; font-size: 11.5px; line-height: 1.55; color: #7b808a; }
+
+@media (max-width: 900px) {
+  .tourney-btn { display: none; }
+  .tourney-page { padding-top: 22px; }
+  .tourney-head { flex-direction: column; align-items: stretch; }
+  .tourney-head h1 { font-size: 27px; }
+  .tourney-card { flex-wrap: wrap; padding: 14px; }
+  .tourney-info { flex-basis: calc(100% - 70px); }
+  .tourney-action { width: 100%; }
+}

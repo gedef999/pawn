@@ -84,6 +84,11 @@ function candidateSummary(sdp = '') {
   return `${count.i}i ${count.m}m ${count.s}s`;
 }
 
+// Aucune adresse trouvée : le navigateur (ou un VPN / une extension) bloque WebRTC, la liaison est impossible
+function assertHasCandidates(pc) {
+  if (candidateSummary(pc.localDescription?.sdp) === '0i 0m 0s') throw new Error('no-ice');
+}
+
 function waitForIce(pc) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise(resolve => {
@@ -187,6 +192,7 @@ export async function createInvite(handlers) {
     link.attach(pc.createDataChannel('pawn'));
     await pc.setLocalDescription(await pc.createOffer());
     await waitForIce(pc);
+    assertHasCandidates(pc);
     const id = offerId(pc.localDescription.sdp);
     const code = INVITE_PREFIX + await pack({ s: pc.localDescription.sdp });
     return {
@@ -224,6 +230,7 @@ export async function answerInvite(inviteCode, handlers) {
     }
     await pc.setLocalDescription(await pc.createAnswer());
     await waitForIce(pc);
+    assertHasCandidates(pc);
     const inviteId = offerId(s);
     return { code: REPLY_PREFIX + await pack({ s: pc.localDescription.sdp, o: inviteId }), inviteId, link };
   } catch (error) {

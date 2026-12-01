@@ -1,10 +1,11 @@
-const CACHE = 'pawn-arena-v9';
+const CACHE = 'pawn-arena-v11';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './p2p.js',
+  './profiles.js',
   './pieces2d.js',
   './progression.js',
   './scene3d.js',

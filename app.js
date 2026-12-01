@@ -15,6 +15,19 @@ import {
 import { mountHQScene, mountArenaScene, unmount3D } from './scene3d.js';
 import { renderPieceSVG } from './pieces2d.js';
 import { p2pSupported, createInvite, answerInvite, INVITE_HASH } from './p2p.js';
+import {
+  PSEUDO_MAX,
+  cleanPseudo,
+  pseudoProblem,
+  listProfiles,
+  getProfile,
+  saveProfile,
+  createProfile,
+  setActiveProfile,
+  resolveActiveProfile,
+  exportProfileCode,
+  restoreBackup,
+} from './profiles.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -34,9 +47,14 @@ function newId() {
 // sont deux joueurs distincts. Elle survit au rechargement de la page mais pas à la fermeture de l'onglet.
 const uid = sessionStorage.pawn_uid || (sessionStorage.pawn_uid = newId());
 
+// Profil enregistré de cet onglet (null tant que le joueur n'a pas choisi ou créé son pseudo)
+const activeProfileId = resolveActiveProfile();
+
 const state = {
   screen: 'home',
-  player: { ...normalizePlayer(JSON.parse(localStorage.pawn_player || 'null'), uid), id: uid },
+  profileId: activeProfileId,
+  player: { ...normalizePlayer(activeProfileId ? getProfile(activeProfileId) : null, uid), id: uid },
+  lobby: new Map(), // Tournois ouverts annoncés par d'autres appareils : code -> { ...annonce, seen }
   previewRankId: null, // Permet d'inspecter n'importe quel grade/matière en 3D dans le QG
   room: null,
   channel: null,
@@ -60,7 +78,7 @@ savePlayer();
 
 function savePlayer() {
   syncPlayerBadgeFields(state.player);
-  localStorage.pawn_player = JSON.stringify(state.player);
+  if (state.profileId) saveProfile(state.profileId, state.player);
 }
 
 const icon = (name, size = 20) => {
@@ -98,6 +116,7 @@ function shell(content, screen = '', extraClass = '') {
     <header class="topbar">
       <button class="brand" data-home><span class="brand-mark"><span>${pMeta.glyph}</span></span><span>PAWN</span></button>
       <div class="topbar-right">
+        <button class="armory-btn tourney-btn ${screen === 'tournaments' ? 'active' : ''}" data-tournaments title="Tournois ouverts en ce moment">${icon('trophy', 15)} <span>Tournois</span>${openTournaments().length ? `<small>${openTournaments().length}</small>` : ''}</button>
         <button class="armory-btn" data-armory title="Progression & Aperçu des paliers">${icon('star', 15)} <span>Progression</span> <small>${getUnlockedRanks(state.player).length}/${RANKS.length}</small></button>
         <button class="rank-pill" data-profile>
           <span class="online-dot"></span>
@@ -111,6 +130,7 @@ function shell(content, screen = '', extraClass = '') {
     <nav class="bottom-nav">
       <button class="${screen === 'home' ? 'active' : ''}" data-home><span>${pMeta.glyph}</span><small>QG 3D</small></button>
       <button class="${screen === 'room' ? 'active' : ''}" data-room-nav>${icon('users')}<small>Salon</small></button>
+      <button class="${screen === 'tournaments' ? 'active' : ''}" data-tournaments>${icon('trophy')}<small>Tournois</small></button>
       <button data-armory>${icon('star')}<small>Étoile</small></button>
       <button data-profile>${icon('user')}<small>Profil</small></button>
     </nav>
@@ -173,7 +193,7 @@ function renderHome() {
     material: shownRank.material,
   });
 
-  $('[data-create]').onclick = showCreate;
+  $('[data-create]').onclick = () => showCreate();
   $('[data-join]').onclick = showJoin;
   $('[data-local]').onclick = () => startLocal();
 
@@ -271,13 +291,21 @@ function showProfileModal() {
     <h2>${escapeHtml(state.player.name)}</h2>
     <p class="modal-help">Grade actif : <b style="color:${MATERIALS[active.material].accent}">${active.title}</b> · ${state.player.elo} ELO</p>
     <label class="field-label">PSEUDO AFFICHÉ EN SALON
-      <input class="text-input" id="player-name-input" maxlength="16" value="${escapeHtml(state.player.name)}">
+      <input class="text-input" id="player-name-input" maxlength="${PSEUDO_MAX}" value="${escapeHtml(state.player.name)}">
     </label>
     <div class="profile-stats-box">
       <div><b>${state.player.wins}</b><small>Victoires</small></div>
+      <div><b>${state.player.gamesPlayed}</b><small>Parties jouées</small></div>
       <div><b>${state.player.tournamentWins}</b><small>Tournois gagnés</small></div>
       <div><b>${state.player.bestSurvivalStreak}</b><small>Meilleure Survie</small></div>
       <div><b>${getUnlockedRanks(state.player).length}/${RANKS.length}</b><small>Pièces 3D</small></div>
+    </div>
+    <div class="profile-account">
+      <small>PROFIL ENREGISTRÉ SUR CET APPAREIL</small>
+      <p>Votre pseudo et vos stats sont gardés d’une visite à l’autre. Pour les retrouver sur un autre appareil, copiez votre code de sauvegarde, puis collez-le là-bas (« J’ai un code de sauvegarde »).</p>
+      <button class="share-btn" id="backup-copy">${icon('copy', 14)} Copier mon code de sauvegarde</button>
+      <textarea class="signal-box hidden" id="backup-box" readonly></textarea>
+      <button class="share-btn" id="switch-player">${icon('user', 14)} Changer de joueur</button>
     </div>
     <div class="sim-box">
       <small>ATELIER DE TEST RAPIDE DES PALIERS 3D</small>
@@ -289,11 +317,29 @@ function showProfileModal() {
         <button data-sim="reset">Réinitialiser Novice</button>
       </div>
     </div>
+    <p class="modal-error hidden" id="profile-error"></p>
     <button class="primary modal-submit" id="save-profile">Enregistrer</button>`);
 
+  $('#backup-copy').onclick = async () => {
+    const box = $('#backup-box');
+    box.value = exportProfileCode(state.player);
+    box.classList.remove('hidden');
+    await copyField(box);
+  };
+  $('#switch-player').onclick = () => showWelcome({ switching: true });
+
   $('#save-profile').onclick = () => {
-    const val = $('#player-name-input').value.trim();
-    if (val) state.player.name = val;
+    const val = cleanPseudo($('#player-name-input').value);
+    // Le pseudo n'est contrôlé que s'il change : un ancien profil garde son nom actuel
+    if (val !== state.player.name) {
+      const problem = pseudoProblem(val, state.profileId);
+      if (problem) {
+        $('#profile-error').textContent = problem;
+        $('#profile-error').classList.remove('hidden');
+        return;
+      }
+      state.player.name = val;
+    }
     savePlayer();
     $('.modal-backdrop')?.remove();
     if (state.screen === 'home') renderHome();
@@ -337,7 +383,111 @@ function showProfileModal() {
   });
 }
 
-function showCreate() {
+// --- Inscription et connexion des joueurs (profils enregistrés sur l'appareil) ---
+
+// Fenêtre qui ne se ferme pas toute seule : le joueur doit aller au bout
+function lockedModal(inner) {
+  modal(inner);
+  $('.modal-backdrop').onclick = null;
+}
+
+// Un profil est choisi : la page repart de zéro avec ce joueur (salons, liaisons et scènes d'avant sont abandonnés)
+function enterProfile(profileId, { fresh = false } = {}) {
+  setActiveProfile(profileId);
+  if (fresh) location.replace(location.pathname);
+  else location.reload();
+}
+
+// Connexion ou inscription. switching : le joueur change de profil depuis l'application (fenêtre fermable).
+function showWelcome({ switching = false } = {}) {
+  const profiles = listProfiles();
+  const rows = profiles.map(p => `<button class="profile-row" data-profile-id="${p.profileId}">
+      <span class="profile-avatar">${PIECE_META[p.piece || 'pawn'].glyph}</span>
+      <span><b>${escapeHtml(p.name)}</b><small>${escapeHtml(p.rankTitle || 'Pion Novice')} · ${p.elo} ELO · ${p.wins} victoire${p.wins > 1 ? 's' : ''}</small></span>
+      <i>→</i>
+    </button>`).join('');
+
+  (switching ? modal : lockedModal)(`${switching ? `<button class="modal-close" data-close>${icon('x')}</button>` : ''}
+    <p class="eyebrow"><span></span> ${profiles.length ? 'CONNEXION' : 'BIENVENUE'}</p>
+    <h2>${profiles.length ? 'Qui joue ?' : 'Choisissez votre pseudo'}</h2>
+    <p class="modal-help">Votre pseudo et vos stats sont enregistrés sur cet appareil et retrouvés à chaque visite.</p>
+    ${profiles.length ? `<div class="profile-list">${rows}</div><p class="welcome-or"><span>nouveau joueur</span></p>` : ''}
+    <label class="field-label">PSEUDO
+      <input class="text-input" id="welcome-name" maxlength="${PSEUDO_MAX}" placeholder="Votre pseudo" autocomplete="off">
+    </label>
+    <p class="modal-error hidden" id="welcome-error"></p>
+    <button class="primary modal-submit" id="welcome-create">${icon('user')} Créer mon profil</button>
+    <button class="text-action direct-join-link" id="welcome-restore">J’ai un code de sauvegarde</button>
+    <div class="hidden" id="welcome-restore-box">
+      <label class="field-label">CODE DE SAUVEGARDE
+        <textarea class="signal-box" id="welcome-code" placeholder="PAWN-PROFIL…"></textarea>
+      </label>
+      <button class="share-btn" id="welcome-restore-go">Restaurer mon profil</button>
+    </div>`);
+
+  const error = $('#welcome-error');
+  const showError = text => {
+    error.textContent = text;
+    error.classList.remove('hidden');
+  };
+
+  $$('[data-profile-id]').forEach(row => {
+    row.onclick = () => enterProfile(row.dataset.profileId, { fresh: switching });
+  });
+
+  const create = () => {
+    const name = cleanPseudo($('#welcome-name').value);
+    const problem = pseudoProblem(name);
+    if (problem) return showError(problem);
+    enterProfile(createProfile(name), { fresh: switching });
+  };
+  $('#welcome-create').onclick = create;
+  $('#welcome-name').onkeydown = e => { if (e.key === 'Enter') create(); };
+  $('#welcome-name').focus();
+
+  $('#welcome-restore').onclick = () => {
+    $('#welcome-restore-box').classList.remove('hidden');
+    $('#welcome-code').focus();
+  };
+  $('#welcome-restore-go').onclick = () => {
+    try {
+      enterProfile(restoreBackup($('#welcome-code').value), { fresh: switching });
+    } catch {
+      showError('Code de sauvegarde incomplet ou abîmé. Recopiez-le en entier, du début à la fin.');
+    }
+  };
+}
+
+// Joueur d'avant les profils (encore nommé « Novice ») : il garde sa progression et choisit son pseudo
+function showPseudoPrompt(onDone) {
+  lockedModal(`<p class="eyebrow"><span></span> VOTRE PROFIL</p>
+    <h2>Choisissez votre pseudo</h2>
+    <p class="modal-help">Vos stats actuelles sont conservées et seront retrouvées à chaque visite sous ce pseudo.</p>
+    <label class="field-label">PSEUDO
+      <input class="text-input" id="pseudo-name" maxlength="${PSEUDO_MAX}" placeholder="Votre pseudo" autocomplete="off">
+    </label>
+    <p class="modal-error hidden" id="pseudo-error"></p>
+    <button class="primary modal-submit" id="pseudo-save">${icon('user')} Valider</button>`);
+
+  const save = () => {
+    const name = cleanPseudo($('#pseudo-name').value);
+    const problem = pseudoProblem(name, state.profileId);
+    if (problem) {
+      $('#pseudo-error').textContent = problem;
+      $('#pseudo-error').classList.remove('hidden');
+      return;
+    }
+    state.player.name = name;
+    savePlayer();
+    $('.modal-backdrop')?.remove();
+    onDone();
+  };
+  $('#pseudo-save').onclick = save;
+  $('#pseudo-name').onkeydown = e => { if (e.key === 'Enter') save(); };
+  $('#pseudo-name').focus();
+}
+
+function showCreate(presetMode = 'duel') {
   modal(`<button class="modal-close" data-close>${icon('x')}</button>
     <p class="eyebrow"><span></span> NOUVEAU SALON 3D</p><h2>Choisissez votre mode</h2>
     <div class="mode-grid">
@@ -378,6 +528,7 @@ function showCreate() {
       $('.round-setting').classList.toggle('hidden', $('input', c).value !== 'swiss');
     };
   });
+  if (presetMode !== 'duel') $(`.mode-card input[value="${presetMode}"]`)?.closest('.mode-card').click();
   $('#handicap').onchange = e => {
     $('#handicap-options').classList.toggle('hidden', !e.target.checked);
   };
@@ -456,6 +607,7 @@ function createRoom(settings) {
   openChannel();
   history.replaceState({}, '', `?room=${code}`);
   renderRoom();
+  announceTournament();
 }
 
 function joinRoom(code) {
@@ -584,6 +736,168 @@ function broadcast(type, payload = null) {
   state.peers.forEach(link => link.send(text));
 }
 
+// --- Tournois ouverts ---
+// Chaque hôte de Tournoi Suisse annonce son salon toutes les quelques secondes : aux autres onglets du
+// navigateur (BroadcastChannel) et, si le jeu est servi par server.mjs, aux autres appareils du même
+// réseau (salon WebSocket « LOBBY »). Une annonce qui n'est plus renouvelée disparaît après LOBBY_TTL.
+const LOBBY_CODE = 'LOBBY';
+const LOBBY_TTL = 12000;
+const LOBBY_TICK = 2000;
+const lobbyChannel = new BroadcastChannel('pawn_lobby');
+let lobbySocket = null;
+let lobbyAnnounced = null; // code du tournoi annoncé en dernier
+let lobbyShown = ''; // contenu de la liste affichée : on ne redessine que s'il change
+
+function myTournamentAd() {
+  const r = state.room;
+  if (!r || r.local || r.host !== uid || r.settings?.mode !== 'swiss' || r.swiss?.finished) return null;
+  return {
+    code: r.code,
+    hostName: r.players[0]?.name || state.player.name,
+    players: r.players.length,
+    max: 8,
+    rounds: r.swiss.totalRounds,
+    round: r.swiss.round || 0,
+    base: r.settings.base,
+    inc: r.settings.inc,
+  };
+}
+
+function sendLobby(message) {
+  message.sender = uid;
+  lobbyChannel.postMessage(message);
+  if (lobbySocket?.readyState === WebSocket.OPEN) lobbySocket.send(JSON.stringify(message));
+}
+
+function announceTournament() {
+  const ad = myTournamentAd();
+  if (ad) {
+    lobbyAnnounced = ad.code;
+    sendLobby({ type: 'tournament', ad });
+  } else if (lobbyAnnounced) {
+    sendLobby({ type: 'tournament-end', code: lobbyAnnounced });
+    lobbyAnnounced = null;
+  }
+}
+
+function receiveLobby(data) {
+  if (!data || data.sender === uid) return;
+  if (data.type === 'tournament' && data.ad?.code) {
+    state.lobby.set(data.ad.code, { ...data.ad, host: data.sender, seen: Date.now() });
+  } else if (data.type === 'tournament-end') {
+    state.lobby.delete(data.code);
+  } else if (data.type === 'lobby-hello') {
+    announceTournament(); // un nouvel arrivant demande la liste : on répond sans attendre
+  }
+  refreshTournaments();
+}
+
+// Tournois des autres joueurs, encore annoncés, sauf celui dont on est déjà l'hôte
+function openTournaments() {
+  const limit = Date.now() - LOBBY_TTL;
+  for (const [code, ad] of state.lobby) if (ad.seen < limit) state.lobby.delete(code);
+  return [...state.lobby.values()]
+    .filter(ad => ad.code !== state.room?.code)
+    .sort((a, b) => (a.round > 0) - (b.round > 0) || b.players - a.players);
+}
+
+function openLobbySocket() {
+  if (state.relay !== true || lobbySocket) return;
+  const socket = new WebSocket(relayUrl(LOBBY_CODE));
+  lobbySocket = socket;
+  socket.onopen = () => {
+    sendLobby({ type: 'lobby-hello' });
+    announceTournament();
+  };
+  socket.onmessage = event => {
+    try { receiveLobby(JSON.parse(event.data)); } catch {}
+  };
+  socket.onclose = () => {
+    if (lobbySocket === socket) lobbySocket = null;
+    setTimeout(openLobbySocket, 3000);
+  };
+  socket.onerror = () => socket.close();
+}
+
+function startLobby() {
+  lobbyChannel.onmessage = ({ data }) => receiveLobby(data);
+  sendLobby({ type: 'lobby-hello' });
+  let tick = 0;
+  setInterval(() => {
+    if (tick++ % 2 === 0) announceTournament();
+    refreshTournaments();
+  }, LOBBY_TICK);
+}
+
+function lobbySignature() {
+  const mine = myTournamentAd();
+  return [mine, ...openTournaments()].filter(Boolean).map(ad => `${ad.code}:${ad.players}:${ad.round}`).join('|') + `|${state.relay}`;
+}
+
+function refreshTournaments() {
+  if (state.screen === 'tournaments' && lobbySignature() !== lobbyShown) renderTournaments();
+}
+
+function cadenceLabel(ad) {
+  return ad.base ? `${Math.round(ad.base / 60)} + ${ad.inc || 0} min` : 'Sans chrono';
+}
+
+function tournamentCard(ad, mine) {
+  const started = ad.round > 0;
+  const status = started ? `Ronde ${ad.round}/${ad.rounds} en cours` : 'Inscriptions ouvertes';
+  const full = ad.players >= ad.max;
+  return `<article class="tourney-card ${started ? 'running' : ''}">
+    <div class="tourney-glyph">♛</div>
+    <div class="tourney-info">
+      <b>${mine ? 'Mon tournoi' : `Tournoi de ${escapeHtml(ad.hostName)}`}</b>
+      <small>${ad.rounds} rondes · ${cadenceLabel(ad)} · ${ad.players}/${ad.max} joueurs</small>
+      <span class="tourney-status"><i></i> ${status}</span>
+    </div>
+    ${mine
+      ? `<button class="primary tourney-action" data-open-mine>Ouvrir mon salon</button>`
+      : started || full
+      ? `<button class="secondary tourney-action" disabled>${started ? 'En cours' : 'Complet'}</button>`
+      : `<button class="primary tourney-action" data-join-tourney="${escapeHtml(ad.code)}">Rejoindre</button>`}
+  </article>`;
+}
+
+function renderTournaments() {
+  clearTimeout(state.botTimeout);
+  clearInterval(state.timer);
+  unmount3D();
+  state.screen = 'tournaments';
+  lobbyShown = lobbySignature();
+
+  const mine = myTournamentAd();
+  const others = openTournaments();
+  const cards = [mine && tournamentCard(mine, true), ...others.map(ad => tournamentCard(ad, false))].filter(Boolean).join('');
+  const note = state.relay === false
+    ? 'Ce jeu est en ligne sans serveur de salons : un tournoi n’apparaît ici que s’il est ouvert dans ce même navigateur. Pour jouer avec quelqu’un d’autre, ouvrez un tournoi puis envoyez-lui le lien d’invitation (bouton « Inviter un ami » dans le salon).'
+    : state.relay === true
+    ? 'Les tournois ouverts sur ce réseau apparaissent ici automatiquement, sans rien actualiser.'
+    : 'Recherche des tournois en cours…';
+
+  $('#app').innerHTML = shell(`<section class="tourney-page">
+      <div class="tourney-head">
+        <div><p class="eyebrow"><span></span> TOURNOIS SUISSES</p><h1>Tournois ouverts</h1></div>
+        <button class="primary tourney-create" data-new-tourney>${icon('plus')} Créer un tournoi</button>
+      </div>
+      <div class="tourney-list">${cards || `<div class="tourney-empty">
+        <span>♛</span><b>Aucun tournoi ouvert pour le moment</b>
+        <small>Soyez le premier : ouvrez un tournoi et invitez des joueurs.</small>
+      </div>`}</div>
+      <p class="tourney-note">${note}</p>
+    </section>`, 'tournaments');
+  bindCommon();
+
+  $('[data-new-tourney]').onclick = () => showCreate('swiss');
+  $('[data-open-mine]')?.addEventListener('click', renderRoom);
+  $$('[data-join-tourney]').forEach(btn => {
+    btn.onclick = () => joinRoom(btn.dataset.joinTourney);
+  });
+  sendLobby({ type: 'lobby-hello' });
+}
+
 // --- Liaison directe entre appareils (WebRTC), sans serveur relais ---
 
 function dropPendingLink() {
@@ -634,6 +948,7 @@ function directCodeError(error, expected) {
       : 'C’est un code d’invitation. Collez ici le code de réponse renvoyé par votre ami.';
   }
   if (error?.message === 'invalid') return 'Code incomplet ou abîmé. Recopiez-le en entier, du début à la fin.';
+  if (error?.message === 'no-ice') return 'Ce navigateur bloque la liaison directe : aucune adresse réseau n’a pu être trouvée. Désactivez le VPN, le mode économie de données ou le blocage de WebRTC, ou essayez avec Chrome ou Safari.';
   if (error?.message === 'stale') return 'Ce code répond à une ancienne invitation, qui n’est plus valable. Renvoyez à votre ami le lien de l’étape 1 et demandez-lui un nouveau code.';
   if (error?.message === 'used') return 'Un code de réponse a déjà été utilisé pour cette invitation. Recommencez avec une nouvelle invitation.';
   return 'La liaison directe n’a pas pu être préparée sur cet appareil.';
@@ -1661,6 +1976,7 @@ function bindCommon() {
   });
   $$('[data-armory]').forEach(b => { b.onclick = showArmoryModal; });
   $$('[data-profile]').forEach(b => { b.onclick = showProfileModal; });
+  $$('[data-tournaments]').forEach(b => { b.onclick = renderTournaments; });
 }
 
 function escapeHtml(str = '') {
@@ -1668,15 +1984,28 @@ function escapeHtml(str = '') {
 }
 
 function boot() {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  // Pas de profil dans cet onglet : le joueur se connecte ou s'inscrit avant tout le reste
+  if (!state.profileId) return showWelcome();
+  // Joueur d'avant les profils : il choisit d'abord son pseudo
+  if (state.player.name === 'Novice') return showPseudoPrompt(startApp);
+  startApp();
+}
+
+function startApp() {
   const code = new URLSearchParams(location.search).get('room');
   if (code && !location.hash.startsWith(INVITE_HASH)) joinRoom(code.toUpperCase());
   else renderHome();
   openInviteFromHash();
   window.addEventListener('hashchange', openInviteFromHash);
+  startLobby();
 
   probeRelay().then(available => {
     state.relay = available;
-    if (available) return;
+    if (available) {
+      openLobbySocket();
+      return;
+    }
     // Jeu servi comme simples fichiers : on arrête le relais et on met en avant l'invitation directe
     const socket = state.socket;
     state.socket = null;
@@ -1685,8 +2014,6 @@ function boot() {
     const joinHint = $('[data-join] small');
     if (joinHint) joinHint.textContent = JOIN_HINT_DIRECT;
   });
-
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 
 boot();
