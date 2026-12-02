@@ -72,6 +72,8 @@ const state = {
   timer: null,
   botTimeout: null,
   sidebarTab: 'moves',
+  chat: [], // Messages de la partie en cours : { id, sender, name, text, at }
+  review: null, // Relecture : { snapshot, players, winnerColor, reason, extra, ply }
 };
 
 savePlayer();
@@ -104,6 +106,11 @@ const icon = (name, size = 20) => {
     user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
     lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
     bot: '<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 3v5M9 14h.01M15 14h.01M9 17h6"/>',
+    chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    first: '<path d="M18 17V7M6 17l6-5-6-5"/>',
+    prev: '<path d="m15 18-6-6 6-6"/>',
+    next: '<path d="m9 18 6-6-6-6"/>',
+    last: '<path d="M6 17V7M18 17l-6-5 6-5"/>',
   };
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths[name] || ''}</svg>`;
 };
@@ -725,6 +732,15 @@ function receiveMessage(data) {
     if (data.payload.activeMatchPlayers) state.activeMatchPlayers = data.payload.activeMatchPlayers;
     if (state.screen !== 'game') renderGame();
     else updateGameUI();
+  }
+  if (data.type === 'chat' && data.payload?.text) {
+    pushChatMessage({
+      id: data.payload.id || `${data.sender}-${data.payload.at || Date.now()}`,
+      sender: data.sender,
+      name: data.payload.name || 'Joueur',
+      text: String(data.payload.text).slice(0, 160),
+      at: data.payload.at || Date.now(),
+    });
   }
 }
 
@@ -1502,6 +1518,7 @@ function startLocal() {
 
 function startGame(fresh = true) {
   unmount3D();
+  state.review = null;
   if (fresh || !state.game) state.game = new ChessGame();
   const s = state.room.settings;
   if (s.handicap) {
@@ -1510,6 +1527,10 @@ function startGame(fresh = true) {
     state.clocks = { w: s.base ? s.base * 1000 : null, b: s.base ? s.base * 1000 : null, active: 'w', last: Date.now() };
   }
   state.selected = null;
+  if (fresh) {
+    state.chat = [];
+    state.sidebarTab = 'moves';
+  }
   const blackPlayer = state.activeMatchPlayers[1];
   state.orientation = blackPlayer?.id === uid && !state.room.local ? 'b' : 'w';
   state.screen = 'game';
@@ -1552,22 +1573,35 @@ function formatTime(ms) {
   return `${min}:${String(sec).padStart(2, '0')}`;
 }
 
-function playerBar(color, top = false) {
-  const p = color === 'w' ? state.activeMatchPlayers[0] : state.activeMatchPlayers[1];
-  const captured = capturedPieces(color);
-  const mode = state.room.settings.mode;
+function playerBar(color, top = false, players = state.activeMatchPlayers) {
+  const p = color === 'w' ? players[0] : players[1];
+  const captured = state.review ? reviewCaptured(color) : capturedPieces(color);
+  const mode = state.room?.settings?.mode || 'duel';
+  const mine = !state.review && p?.id === uid;
   const glyph = mode === 'duel' ? PIECE_META[p?.piece || 'pawn'].glyph : (color === 'w' ? '♙' : '♟');
-  const subtitle = mode === 'hill' && state.room.hill?.championId === p?.id
+  const subtitle = mode === 'hill' && state.room?.hill?.championId === p?.id
     ? `♛ SUR LE TRÔNE · SÉRIE ${state.room.hill.streak}🔥`
     : mode === 'swiss'
     ? `PION DE TOURNOI · ${state.room.swiss?.scores?.[p?.id] ?? 0} PT`
     : `${(p?.rankTitle || 'PION NOVICE').toUpperCase()} · ${p?.elo || 800}`;
+  const clockMs = state.review ? null : state.clocks[color];
+  const ticking = !state.review && state.clocks.active === color;
 
-  return `<div class="game-player ${state.clocks.active === color ? 'active' : ''} ${top ? 'top' : ''}" data-player-color="${color}">
+  return `<div class="game-player ${ticking ? 'active' : ''} ${mine ? 'mine' : ''} ${top ? 'top' : ''}" data-player-color="${color}">
     <div class="avatar">${glyph}</div>
-    <div class="player-info"><b>${escapeHtml(p?.name || 'Joueur')}</b><small>${subtitle}</small><span class="captured-row" data-captured="${color}">${captured}</span></div>
-    <div class="clock ${state.clocks.active === color ? 'ticking' : ''}" data-clock="${color}">${formatTime(state.clocks[color])}</div>
+    <div class="player-info"><b>${escapeHtml(p?.name || 'Joueur')}${mine ? ' <em class="you-tag">vous</em>' : ''}</b><small>${subtitle}</small><span class="captured-row" data-captured="${color}">${captured}</span></div>
+    <div class="clock ${ticking ? 'ticking' : ''}" data-clock="${color}" title="${color === 'w' ? 'Temps des Blancs' : 'Temps des Noirs'}">${formatTime(clockMs)}</div>
   </div>`;
+}
+
+function reviewCaptured(color) {
+  const enemyColor = color === 'w' ? 'b' : 'w';
+  const history = state.review?.snapshot?.history || [];
+  return history
+    .slice(0, state.review.ply)
+    .filter(h => h.color === color && h.captured)
+    .map(h => renderPieceSVG(enemyColor, h.captured, 'captured-piece-svg'))
+    .join('');
 }
 
 function capturedPieces(color) {
@@ -1589,11 +1623,13 @@ function renderGame() {
     ? `TOURNOI SUISSE · RONDE ${state.room.swiss?.round || 1}/${state.room.swiss?.totalRounds || 3}`
     : `DUEL · ${state.room.code}`;
 
-  const sideBody = state.sidebarTab === 'moves'
-    ? `<div class="moves" data-moves>${movesHTML()}</div>`
-    : `<div class="moves">${spectators.length
+  const sideBody = state.sidebarTab === 'chat'
+    ? chatPanelHTML()
+    : state.sidebarTab === 'specs'
+    ? `<div class="moves">${spectators.length
         ? spectators.map(s => `<div class="spec-row"><span>♟</span><b>${escapeHtml(s.name)}</b><small>En attente</small></div>`).join('')
-        : '<div class="moves-empty"><span>👁</span><p>Aucun spectateur en attente.</p></div>'}</div>`;
+        : '<div class="moves-empty"><span>👁</span><p>Aucun spectateur en attente.</p></div>'}</div>`
+    : `<div class="moves" data-moves>${movesHTML()}</div>`;
 
   const content = `<section class="game-shell">
     <div class="game-top">
@@ -1611,10 +1647,11 @@ function renderGame() {
       <aside class="game-sidebar">
         <div class="tabs">
           <button class="${state.sidebarTab === 'moves' ? 'active' : ''}" data-tab="moves">COUPS</button>
+          <button class="${state.sidebarTab === 'chat' ? 'active' : ''}" data-tab="chat">${icon('chat', 12)} CHAT${state.chat.length ? ` (${state.chat.length})` : ''}</button>
           <button class="${state.sidebarTab === 'specs' ? 'active' : ''}" data-tab="specs">FILE (${spectators.length})</button>
         </div>
         ${sideBody}
-        <div class="spectator-note">${icon('eye', 15)} <span>${spectators.length} joueur${spectators.length > 1 ? 's' : ''} en file / spectateur</span></div>
+        <div class="spectator-note">${icon('eye', 15)} <span>${spectators.length} joueur${spectators.length > 1 ? 's' : ''} en file / spectateur · les deux chronos sont visibles</span></div>
         <div class="side-actions"><button data-flip>${icon('rotate', 14)} Tourner le plateau</button><button data-draw>½ Proposer nulle</button><button class="danger" data-resign>${icon('flag', 14)} Abandonner</button></div>
       </aside>
     </div></section>`;
@@ -1623,13 +1660,77 @@ function renderGame() {
   bindGame();
 }
 
-function movesHTML() {
-  if (!state.game.history.length) return '<div class="moves-empty"><span>♙</span><p>La partie commence.<br>Aux Blancs de jouer.</p></div>';
+function movesHTML(history = state.game?.history || [], activePly = null) {
+  if (!history.length) return '<div class="moves-empty"><span>♙</span><p>La partie commence.<br>Aux Blancs de jouer.</p></div>';
+  const interactive = activePly !== null; // Relecture : chaque coup est cliquable
   let html = '';
-  for (let i = 0; i < state.game.history.length; i += 2) {
-    html += `<div class="move-row"><b>${i / 2 + 1}.</b><span>${state.game.history[i]?.notation || ''}</span><span>${state.game.history[i + 1]?.notation || ''}</span></div>`;
+  for (let i = 0; i < history.length; i += 2) {
+    const n = i / 2 + 1;
+    const cell = (ply, notation) => {
+      if (!interactive) return `<span>${notation || ''}</span>`;
+      const active = activePly === ply ? ' active-ply' : '';
+      return `<button type="button" class="ply-btn${active}" data-ply="${ply}" ${notation ? '' : 'disabled'}>${notation || ''}</button>`;
+    };
+    html += `<div class="move-row"><b>${n}.</b>${cell(i + 1, history[i]?.notation)}${cell(i + 2, history[i + 1]?.notation)}</div>`;
   }
   return html;
+}
+
+function chatPanelHTML() {
+  const rows = state.chat.length
+    ? state.chat.map(m => `<div class="chat-row ${m.sender === uid ? 'mine' : ''}"><b>${escapeHtml(m.name)}</b><span>${escapeHtml(m.text)}</span></div>`).join('')
+    : '<div class="moves-empty"><span>💬</span><p>Aucun message.<br>Écrivez à votre adversaire.</p></div>';
+  return `<div class="chat-panel">
+    <div class="chat-log" data-chat-log>${rows}</div>
+    <form class="chat-form" data-chat-form>
+      <input class="text-input" data-chat-input maxlength="160" placeholder="Votre message…" autocomplete="off">
+      <button type="submit" class="primary" title="Envoyer">${icon('chat', 15)}</button>
+    </form>
+  </div>`;
+}
+
+function pushChatMessage(message) {
+  if (state.chat.some(m => m.id === message.id)) return;
+  state.chat.push(message);
+  if (state.chat.length > 80) state.chat = state.chat.slice(-80);
+  if (state.screen === 'game') {
+    if (state.sidebarTab === 'chat') {
+      const log = $('[data-chat-log]');
+      if (log) {
+        log.innerHTML = state.chat.map(m => `<div class="chat-row ${m.sender === uid ? 'mine' : ''}"><b>${escapeHtml(m.name)}</b><span>${escapeHtml(m.text)}</span></div>`).join('');
+        log.scrollTop = log.scrollHeight;
+      }
+    } else if (message.sender !== uid) {
+      toast(`${message.name} : ${message.text}`);
+    }
+  }
+}
+
+function sendChat(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (!clean) return;
+  const message = {
+    id: `${uid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    sender: uid,
+    name: state.player.name,
+    text: clean,
+    at: Date.now(),
+  };
+  pushChatMessage(message);
+  if (!state.room?.local) broadcast('chat', { id: message.id, name: message.name, text: message.text, at: message.at });
+}
+
+function bindChatForm() {
+  const form = $('[data-chat-form]');
+  if (!form) return;
+  const log = $('[data-chat-log]');
+  if (log) log.scrollTop = log.scrollHeight;
+  form.onsubmit = e => {
+    e.preventDefault();
+    const input = $('[data-chat-input]');
+    sendChat(input?.value);
+    if (input) { input.value = ''; input.focus(); }
+  };
 }
 
 function bindGame() {
@@ -1650,6 +1751,7 @@ function bindGame() {
   $$('[data-tab]').forEach(t => {
     t.onclick = () => { state.sidebarTab = t.dataset.tab; renderGame(); };
   });
+  bindChatForm();
   $('[data-armory]')?.addEventListener('click', showArmoryModal);
   $('[data-exit]').onclick = () => {
     clearTimeout(state.botTimeout);
@@ -1782,12 +1884,25 @@ function startTimer() {
   clearInterval(state.timer);
   state.timer = setInterval(() => {
     const c = state.clocks.active;
-    if (!c || state.clocks[c] === null) return;
+    if (!c || state.clocks[c] === null) {
+      // Même sans chrono actif, on rafraîchit les deux affichages (partie sans limite, ou pause)
+      ['w', 'b'].forEach(color => {
+        const el = $(`[data-clock="${color}"]`);
+        if (el) el.textContent = formatTime(state.clocks[color]);
+      });
+      return;
+    }
     const now = Date.now();
     state.clocks[c] -= now - state.clocks.last;
     state.clocks.last = now;
-    const el = $(`[data-clock="${c}"]`);
-    if (el) el.textContent = formatTime(state.clocks[c]);
+    // Les deux chronos restent visibles et à jour : le vôtre et celui de l'adversaire
+    ['w', 'b'].forEach(color => {
+      const el = $(`[data-clock="${color}"]`);
+      if (!el) return;
+      el.textContent = formatTime(state.clocks[color]);
+      el.classList.toggle('ticking', color === c);
+      $(`[data-player-color="${color}"]`)?.classList.toggle('active', color === c);
+    });
     if (state.clocks[c] <= 0) finishGame(state.game.opponent(c), 'Temps écoulé');
   }, 200);
 }
@@ -1883,6 +1998,17 @@ function finishGame(winnerColor, reason) {
     }
   }
 
+  // Snapshot de la partie pour la relecture (avant de vider le salon)
+  const reviewBundle = {
+    snapshot: state.game.export(),
+    players: [whiteP, blackP],
+    winnerColor,
+    reason,
+    extra: extraSummary,
+    orientation: state.orientation,
+    ply: state.game.history.length,
+  };
+
   r.started = false;
   r.activeMatch = null;
   syncRoomStructures();
@@ -1907,29 +2033,24 @@ function finishGame(winnerColor, reason) {
     : mode === 'swiss' && !r.swiss?.finished
     ? `Lancer la Ronde ${(r.swiss?.round || 1) + 1}`
     : 'Rejouer';
+  const canHostNext = r.local || r.host === uid;
 
   modal(`<div class="result-crown">${winnerP ? '♛' : '½'}</div>
     <p class="eyebrow"><span></span> PARTIE TERMINÉE</p>
     <h2>${winnerP ? `${escapeHtml(winnerP.name)} l’emporte` : 'Partie nulle'}</h2>
     <p class="modal-help">${reasonLabel(reason)}${extraSummary ? `<br><b>${escapeHtml(extraSummary)}</b>` : ''}</p>
     ${unlockHtml}
-    <button class="primary modal-submit" data-next-match>${icon('play')} ${nextActionLabel}</button>
-    ${newlyUnlocked.length ? `<button class="secondary modal-submit" data-view-hq>${icon('spark')} Admirer au QG en 3D</button>` : ''}
-    <button class="secondary modal-submit" data-lobby>${r.local ? 'Retour au QG 3D' : 'Voir l’arène 3D du salon'}</button>`);
+    <div class="result-actions">
+      <button class="secondary modal-submit" data-lobby>${icon('users', 15)} ${r.local ? 'Retour au lobby' : 'Retour au salon'}</button>
+      <button class="secondary modal-submit" data-home-menu>${icon('arrow', 15)} Menu principal</button>
+      <button class="primary modal-submit" data-review>${icon('eye', 15)} Revoir la partie</button>
+      ${canHostNext ? `<button class="text-action" data-next-match>${icon('play', 14)} ${nextActionLabel}</button>` : ''}
+    </div>`);
 
-  $('[data-next-match]').onclick = () => {
-    $('.modal-backdrop')?.remove();
-    state.game = null;
-    if (r.local) startLocal();
-    else startCompetition();
-  };
-  $('[data-view-hq]')?.addEventListener('click', () => {
-    $('.modal-backdrop')?.remove();
-    history.replaceState({}, '', location.pathname);
-    renderHome();
-  });
   $('[data-lobby]').onclick = () => {
     $('.modal-backdrop')?.remove();
+    state.game = null;
+    state.review = null;
     if (r.local) {
       history.replaceState({}, '', location.pathname);
       renderHome();
@@ -1937,6 +2058,153 @@ function finishGame(winnerColor, reason) {
       renderRoom();
     }
   };
+  $('[data-home-menu]').onclick = () => {
+    $('.modal-backdrop')?.remove();
+    state.game = null;
+    state.review = null;
+    history.replaceState({}, '', location.pathname);
+    renderHome();
+  };
+  $('[data-review]').onclick = () => {
+    $('.modal-backdrop')?.remove();
+    openReview(reviewBundle);
+  };
+  $('[data-next-match]')?.addEventListener('click', () => {
+    $('.modal-backdrop')?.remove();
+    state.game = null;
+    state.review = null;
+    if (r.local) startLocal();
+    else startCompetition();
+  });
+}
+
+// Rejoue la partie depuis le début jusqu'au demi-coup (ply) demandé
+function gameAtPly(snapshot, ply) {
+  const game = new ChessGame();
+  for (const move of (snapshot.history || []).slice(0, ply)) {
+    game.move(move.from, move.to, move.promotion || 'q');
+  }
+  return game;
+}
+
+function openReview(bundle) {
+  state.review = { ...bundle, ply: bundle.ply ?? bundle.snapshot.history.length };
+  state.orientation = bundle.orientation || 'w';
+  state.game = gameAtPly(bundle.snapshot, state.review.ply);
+  state.selected = null;
+  state.clocks.active = null;
+  clearInterval(state.timer);
+  clearTimeout(state.botTimeout);
+  renderReview();
+}
+
+function setReviewPly(ply) {
+  if (!state.review) return;
+  const max = state.review.snapshot.history.length;
+  state.review.ply = Math.max(0, Math.min(max, ply));
+  state.game = gameAtPly(state.review.snapshot, state.review.ply);
+  state.selected = null;
+  renderReview();
+}
+
+function renderReview() {
+  state.screen = 'review';
+  const rev = state.review;
+  const players = rev.players;
+  const topColor = state.orientation === 'w' ? 'b' : 'w';
+  const bottomColor = state.orientation;
+  const winnerP = rev.winnerColor === 'w' ? players[0] : rev.winnerColor === 'b' ? players[1] : null;
+  const title = winnerP ? `${winnerP.name} l’emporte` : 'Partie nulle';
+  const ply = rev.ply;
+  const max = rev.snapshot.history.length;
+
+  const content = `<section class="game-shell review-shell">
+    <div class="game-top">
+      <button class="back-btn" data-exit-review>${icon('arrow')}</button>
+      <div><small>RELECTURE</small><b>${escapeHtml(title)} · ${reasonLabel(rev.reason)}</b></div>
+    </div>
+    <div class="game-layout">
+      <section class="board-column">
+        ${playerBar(topColor, true, players)}
+        <div class="board-wrap"><div class="chessboard">${boardHTML()}</div></div>
+        ${playerBar(bottomColor, false, players)}
+        <div class="review-nav">
+          <button data-ply-go="0" title="Début" ${ply <= 0 ? 'disabled' : ''}>${icon('first', 16)}</button>
+          <button data-ply-go="${ply - 1}" title="Coup précédent" ${ply <= 0 ? 'disabled' : ''}>${icon('prev', 16)}</button>
+          <span class="review-ply">${ply} / ${max}</span>
+          <button data-ply-go="${ply + 1}" title="Coup suivant" ${ply >= max ? 'disabled' : ''}>${icon('next', 16)}</button>
+          <button data-ply-go="${max}" title="Fin" ${ply >= max ? 'disabled' : ''}>${icon('last', 16)}</button>
+        </div>
+      </section>
+      <aside class="game-sidebar">
+        <div class="tabs"><button class="active">COUPS</button></div>
+        <div class="moves" data-moves>${movesHTML(rev.snapshot.history, ply)}</div>
+        <div class="side-actions review-side">
+          <button data-lobby-from-review>${icon('users', 14)} ${state.room?.local ? 'Retour au lobby' : 'Retour au salon'}</button>
+          <button data-home-from-review>${icon('arrow', 14)} Menu principal</button>
+        </div>
+      </aside>
+    </div></section>`;
+
+  $('#app').innerHTML = `<main class="app game-screen">${content}</main>`;
+
+  $$('.square').forEach(s => { s.onclick = null; });
+  $$('[data-ply-go]').forEach(b => {
+    b.onclick = () => setReviewPly(+b.dataset.plyGo);
+  });
+  $$('[data-ply]').forEach(b => {
+    b.onclick = () => setReviewPly(+b.dataset.ply);
+  });
+  $('[data-exit-review]').onclick = () => {
+    modal(`<p class="eyebrow"><span></span> RELECTURE</p><h2>Quitter la relecture ?</h2>
+      <div class="result-actions">
+        <button class="secondary modal-submit" data-lobby-from-review>${icon('users', 15)} ${state.room?.local ? 'Retour au lobby' : 'Retour au salon'}</button>
+        <button class="secondary modal-submit" data-home-from-review>${icon('arrow', 15)} Menu principal</button>
+        <button class="text-action" data-close>Rester</button>
+      </div>`);
+    $('[data-lobby-from-review]').onclick = leaveReviewToLobby;
+    $('[data-home-from-review]').onclick = leaveReviewToHome;
+  };
+  $('[data-lobby-from-review]')?.addEventListener('click', leaveReviewToLobby);
+  $('[data-home-from-review]')?.addEventListener('click', leaveReviewToHome);
+
+  const movesBox = $('[data-moves]');
+  const active = movesBox?.querySelector('.active-ply');
+  active?.scrollIntoView({ block: 'nearest' });
+
+  // Flèches du clavier : ← → début/fin avec Home/End
+  window.onkeydown = e => {
+    if (state.screen !== 'review' || !state.review) return;
+    if (['INPUT', 'TEXTAREA'].includes(e.target?.tagName)) return;
+    if (e.key === 'ArrowLeft') setReviewPly(state.review.ply - 1);
+    else if (e.key === 'ArrowRight') setReviewPly(state.review.ply + 1);
+    else if (e.key === 'Home') setReviewPly(0);
+    else if (e.key === 'End') setReviewPly(state.review.snapshot.history.length);
+  };
+}
+
+function leaveReviewToLobby() {
+  $('.modal-backdrop')?.remove();
+  window.onkeydown = null;
+  state.review = null;
+  state.game = null;
+  if (state.room?.local) {
+    history.replaceState({}, '', location.pathname);
+    renderHome();
+  } else if (state.room) {
+    renderRoom();
+  } else {
+    renderHome();
+  }
+}
+
+function leaveReviewToHome() {
+  $('.modal-backdrop')?.remove();
+  window.onkeydown = null;
+  state.review = null;
+  state.game = null;
+  history.replaceState({}, '', location.pathname);
+  renderHome();
 }
 
 function reasonLabel(r) {
